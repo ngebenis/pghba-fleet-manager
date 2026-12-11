@@ -383,8 +383,12 @@ async function grant() {
 async function revoke(id: string) {
   if (!confirm('Revoke this temporary access?')) return
   try {
-    await tempAccessApi.revoke(id)
-    toast.success('Temp access revoked')
+    const { data } = await tempAccessApi.revoke(id)
+    if (data?.write_back_failed) {
+      toast.error(data.warning || 'Revoked in database, but failed to sync pg_hba.conf on the server')
+    } else {
+      toast.success('Temp access revoked')
+    }
     await load()
   } catch {
     toast.error('Failed to revoke')

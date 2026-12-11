@@ -155,14 +155,24 @@ func (h *TempAccessHandler) Grant(c *gin.Context) {
 		return
 	}
 
-	// Write-back pg_hba.conf ke server via SSH + reload PostgreSQL
-	go func() {
-		if err := h.writer.WriteAndReload(iid, &uid, claims.Username, c.ClientIP()); err != nil {
-			log.Printf("[temp_access] write-back failed for instance %s: %v", iid, err)
-		} else {
-			log.Printf("[temp_access] pg_hba.conf updated after grant for instance %s", iid)
-		}
-	}()
+	// Write-back pg_hba.conf ke server via SSH + reload PostgreSQL. Ini
+	// sengaja synchronous: Grant dulu pernah "berhasil" di UI (rule +
+	// TempAccess tersimpan) padahal write-back-nya gagal di background dan
+	// errornya cuma masuk log server — admin mengira akses sudah aktif,
+	// padahal pg_hba.conf di server tidak pernah berubah. Kalau write-back
+	// gagal sekarang, rollback rule+TempAccess yang baru dibuat supaya
+	// tidak ada record "Active" yang menyesatkan, dan errornya (termasuk
+	// pesan "gunakan Import HBA dulu" bila itu sebabnya) langsung tampil
+	// ke pemberi akses.
+	if err := h.writer.WriteAndReload(iid, &uid, claims.Username, c.ClientIP()); err != nil {
+		h.db.Delete(&models.TempAccess{}, "id = ?", ta.ID)
+		h.db.Delete(&models.HBARule{}, "id = ?", rule.ID)
+		log.Printf("[temp_access] write-back failed for instance %s, grant rolled back: %v", iid, err)
+		c.JSON(http.StatusBadGateway, gin.H{
+			"error": "Rule tersimpan tapi gagal ditulis ke pg_hba.conf server — akses TIDAK aktif. " + err.Error(),
+		})
+		return
+	}
 
 	h.audit.Log(&uid, claims.Username, models.EventGrantTempAccess,
 		address, &iid, "", c.ClientIP(),
@@ -199,16 +209,27 @@ func (h *TempAccessHandler) Revoke(c *gin.Context) {
 	// Disable rule
 	h.db.Model(&models.HBARule{}).Where("id = ?", ta.RuleID).Update("enabled", false)
 
-	// Write-back pg_hba.conf setelah revoke
+	// Write-back pg_hba.conf setelah revoke — synchronous, dan kegagalannya
+	// dikembalikan jelas ke caller. Ini security-sensitive: kalau write-back
+	// gagal, akses yang sudah ditandai "revoked" di database bisa saja
+	// MASIH aktif secara fisik di server sampai disinkronkan ulang —
+	// membiarkan ini hanya tercatat di log server (seperti sebelumnya)
+	// adalah blind spot nyata, bukan sekadar kosmetik.
 	uid := claims.UserID
-	go func() {
-		if err := h.writer.WriteAndReload(ta.InstanceID, &uid, claims.Username, c.ClientIP()); err != nil {
-			log.Printf("[temp_access] write-back failed on revoke for instance %s: %v", ta.InstanceID, err)
-		}
-	}()
+	writeErr := h.writer.WriteAndReload(ta.InstanceID, &uid, claims.Username, c.ClientIP())
 
 	h.audit.Log(&claims.UserID, claims.Username, models.EventRevokeTempAccess,
 		ta.RuleID.String(), &ta.InstanceID, "", c.ClientIP(), nil)
+
+	if writeErr != nil {
+		log.Printf("[temp_access] write-back failed on revoke for instance %s: %v", ta.InstanceID, writeErr)
+		c.JSON(http.StatusOK, gin.H{
+			"message":           "temp access revoked in database, but failed to sync pg_hba.conf on the server",
+			"write_back_failed": true,
+			"warning":           "Access may still be physically open on the server until this is retried: " + writeErr.Error(),
+		})
+		return
+	}
 	c.JSON(http.StatusOK, gin.H{"message": "temp access revoked"})
 }
 

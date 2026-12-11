@@ -8,6 +8,14 @@ import (
 	"github.com/pghba-manager/backend/internal/models"
 )
 
+// validAuthMethods mirrors the auth_method enum in 001_init.sql exactly —
+// every method PostgreSQL itself accepts in pg_hba.conf.
+var validAuthMethods = map[models.AuthMethod]bool{
+	"trust": true, "reject": true, "md5": true, "scram-sha-256": true,
+	"password": true, "gss": true, "sspi": true, "ident": true,
+	"peer": true, "ldap": true, "radius": true, "cert": true, "pam": true,
+}
+
 // ParseHBAContent parse isi pg_hba.conf dan return slice HBARule
 func ParseHBAContent(content string, instanceID uuid.UUID) []models.HBARule {
 	var rules []models.HBARule
@@ -81,8 +89,20 @@ func ParseHBAContent(content string, instanceID uuid.UUID) []models.HBARule {
 			rule.AuthMethod = models.AuthMethod(fields[4])
 		}
 
-		// Validasi AuthMethod tidak kosong
-		if rule.AuthMethod == "" {
+		// Validasi AuthMethod. Harus cek terhadap daftar method yang
+		// benar-benar valid (bukan cuma "tidak kosong") karena baris
+		// komentar dokumentasi/contoh di pg_hba.conf — mis.
+		// "# TYPE  DATABASE  USER  ADDRESS  METHOD" atau
+		// "# local is a Unix-domain socket" — kebetulan diawali kata
+		// kunci tipe rule (startsWithRuleType di atas), lalu lolos
+		// sebagai "disabled rule" dengan field isian berupa teks
+		// placeholder ("DATABASE", "METHOD", "is", dst), bukan data
+		// rule sungguhan. Tanpa validasi ini baris semacam itu tetap
+		// coba di-INSERT dan baru gagal di database (invalid input
+		// value for enum auth_method) — gagal diam-diam di versi lama,
+		// atau sekarang muncul sebagai "N failed" yang membingungkan
+		// padahal server itu sendiri tidak punya masalah apa pun.
+		if !validAuthMethods[rule.AuthMethod] {
 			continue
 		}
 
