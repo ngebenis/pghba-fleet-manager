@@ -27,6 +27,24 @@ func NewHostHandler(db *gorm.DB, audit *services.AuditService, crypto *services.
 	return &HostHandler{db: db, audit: audit, crypto: crypto}
 }
 
+// sharedSSHKeyHost returns the most recently added host that has a stored
+// SSH key — the deterministic source used whenever a new/edited host, a
+// pre-save validation check, or a key-deployment leaves its own key blank
+// and falls back to "the fleet's shared key". Previously each of those
+// three call sites ran its own `db.Where("ssh_key != ''").First(...)` with
+// no ORDER BY, so Postgres could return any one of them non-deterministically
+// (and the three lookups weren't even guaranteed to agree with each other).
+// Ordering by created_at DESC also means a key rotation naturally
+// propagates to this fallback for every new host added afterward, instead
+// of staying pinned to whichever row happened to come back first.
+func (h *HostHandler) sharedSSHKeyHost() (*models.DBHost, error) {
+	var stored models.DBHost
+	if err := h.db.Where("ssh_key != ''").Order("created_at DESC").First(&stored).Error; err != nil {
+		return nil, err
+	}
+	return &stored, nil
+}
+
 func (h *HostHandler) List(c *gin.Context) {
 	var hosts []models.DBHost
 	h.db.Find(&hosts)
@@ -77,9 +95,8 @@ func (h *HostHandler) Create(c *gin.Context) {
 		host.SSHKey = enc
 	} else if host.SSHKey == "" {
 		// Auto-inherit SSH key from existing host
-		var existing models.DBHost
-		if err := h.db.Where("ssh_key != ''").First(&existing).Error; err == nil {
-			host.SSHKey = existing.SSHKey
+		if shared, err := h.sharedSSHKeyHost(); err == nil {
+			host.SSHKey = shared.SSHKey
 		}
 	}
 
@@ -118,13 +135,20 @@ func (h *HostHandler) Update(c *gin.Context) {
 	delete(updates, "ssh_host_key_fingerprint")
 
 	if key, ok := updates["ssh_key"].(string); ok && key != "" && key != "••••••••" {
-		enc, _ := h.crypto.Encrypt(key)
+		enc, err := h.crypto.Encrypt(key)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to encrypt SSH key"})
+			return
+		}
 		updates["ssh_key"] = enc
 	} else {
 		delete(updates, "ssh_key")
 	}
 
-	h.db.Model(&host).Updates(updates)
+	if err := h.db.Model(&host).Updates(updates).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to update host: " + err.Error()})
+		return
+	}
 	claims := middleware.GetClaims(c)
 	h.audit.Log(&claims.UserID, claims.Username, models.EventEditHost,
 		host.Name, nil, "", c.ClientIP(), nil)
@@ -202,14 +226,14 @@ func (h *HostHandler) resolveSSHKeyForValidate(hostID *uuid.UUID, explicitKey st
 		return explicitKey, nil
 	}
 
-	var stored models.DBHost
 	if hostID != nil {
+		var stored models.DBHost
 		if err := h.db.First(&stored, "id = ?", *hostID).Error; err == nil && stored.SSHKey != "" {
 			return h.crypto.Decrypt(stored.SSHKey)
 		}
 	}
-	if err := h.db.Where("ssh_key != ''").First(&stored).Error; err == nil {
-		return h.crypto.Decrypt(stored.SSHKey)
+	if shared, err := h.sharedSSHKeyHost(); err == nil {
+		return h.crypto.Decrypt(shared.SSHKey)
 	}
 	return "", fmt.Errorf("no SSH key provided and no existing SSH key found to inherit — paste a private key first")
 }
@@ -222,7 +246,10 @@ func (h *HostHandler) Delete(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "not found"})
 		return
 	}
-	h.db.Delete(&host)
+	if err := h.db.Delete(&host).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to delete host: " + err.Error()})
+		return
+	}
 	h.audit.Log(&claims.UserID, claims.Username, models.EventDeleteHost,
 		host.Name, nil, "", c.ClientIP(), nil)
 	c.JSON(http.StatusOK, gin.H{"message": "host deleted"})
@@ -283,9 +310,9 @@ func (h *HostHandler) DeploySSHKey(c *gin.Context) {
 		}
 	}
 
-	// Get public key from any existing host
-	var existingHost models.DBHost
-	if err := h.db.Where("ssh_key != ''").First(&existingHost).Error; err != nil {
+	// Get public key from the shared host key (deterministic — see sharedSSHKeyHost)
+	existingHost, err := h.sharedSSHKeyHost()
+	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "no SSH key found in system"})
 		return
 	}
