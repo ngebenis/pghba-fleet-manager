@@ -61,7 +61,14 @@ func (h *AuthHandler) Login(c *gin.Context) {
 		TokenHash: refreshHash,
 		ExpiresAt: time.Now().Add(h.cfg.JWTRefreshExpiry),
 	}
-	h.db.Create(rt)
+	if err := h.db.Create(rt).Error; err != nil {
+		// Unchecked before: the client would get back a refresh token
+		// whose hash was never persisted, then fail "invalid refresh
+		// token" on every /auth/refresh call later — a login that looked
+		// fully successful but silently broke session renewal.
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to create session"})
+		return
+	}
 
 	// Update last_login
 	now := time.Now()

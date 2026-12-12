@@ -14,7 +14,7 @@
       </select>
       <select class="filter-select" v-model="filters.rule_type" @change="onFilterChange" style="width:110px">
         <option value="">All Types</option>
-        <option>host</option><option>hostssl</option><option>hostnossl</option><option>local</option>
+        <option>host</option><option>hostssl</option><option>hostnossl</option><option>hostgssenc</option><option>hostnogssenc</option><option>local</option>
       </select>
       <select class="filter-select" v-model="filters.enabled" @change="onFilterChange" style="width:110px">
         <option value="">All Status</option>
@@ -377,7 +377,7 @@
             <div class="field-row">
               <div class="field"><label>Type</label>
                 <select v-model="form.rule_type">
-                  <option>host</option><option>hostssl</option><option>hostnossl</option><option>local</option>
+                  <option>host</option><option>hostssl</option><option>hostnossl</option><option>hostgssenc</option><option>hostnogssenc</option><option>local</option>
                 </select>
               </div>
               <div class="field"><label>Method</label>

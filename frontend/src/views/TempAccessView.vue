@@ -354,7 +354,10 @@ async function load() {
     const { data } = await tempAccessApi.list()
     tempAccess.value = Array.isArray(data) ? data : []
   } catch (e) {
-    tempAccess.value = []
+    // Leave existing data in place instead of wiping it to an empty list —
+    // on a security-sensitive page like this, "0 grants" must only ever
+    // mean the list is genuinely empty, never that the fetch failed.
+    toast.error('Failed to load temporary access grants')
   } finally {
     loading.value = false
   }

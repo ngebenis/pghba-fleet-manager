@@ -480,17 +480,30 @@ async function testConn(host: DBHost) {
 
 async function discoverAll() {
   toast.info('Discovering instances on all active hosts...')
+  const errors: string[] = []
   for (const host of hosts.value) {
-    try { await api.post('/instances/discover', { host_id: host.id }) } catch {}
+    try {
+      await api.post('/instances/discover', { host_id: host.id })
+    } catch (e: any) {
+      errors.push(host.name + ': ' + (e.response?.data?.detail || e.response?.data?.error || 'failed'))
+    }
   }
   await load()
-  toast.success('Discovery complete for all hosts')
+  if (errors.length > 0) {
+    toast.error(`Discovery failed for ${errors.length} host(s): ${errors.join('; ')}`)
+  } else {
+    toast.success('Discovery complete for all hosts')
+  }
 }
 async function discoverHost(host: DBHost) {
   toast.info(`Discovering instances on ${host.name}...`)
   try {
     const { data } = await api.post('/instances/discover', { host_id: host.id })
-    toast.success(`${host.name} — found ${data.upserted} instance(s)`)
+    if (data.failed > 0) {
+      toast.error(`${host.name} — found ${data.upserted}, ${data.failed} failed to save — see details`)
+    } else {
+      toast.success(`${host.name} — found ${data.upserted} instance(s)`)
+    }
     await load()
     const { data: updated } = await hostsApi.get(host.id)
     detailHost.value = updated

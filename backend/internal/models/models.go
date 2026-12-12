@@ -84,9 +84,10 @@ func (r *RefreshToken) BeforeCreate(*gorm.DB) error {
 type EnvType string
 
 const (
-	EnvDev  EnvType = "Development"
-	EnvUAT  EnvType = "UAT"
-	EnvProd EnvType = "Production"
+	EnvDev     EnvType = "Development"
+	EnvStaging EnvType = "Staging"
+	EnvUAT     EnvType = "UAT"
+	EnvProd    EnvType = "Production"
 )
 
 type DBHost struct {

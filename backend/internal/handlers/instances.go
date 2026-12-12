@@ -158,6 +158,7 @@ func (h *InstanceHandler) Discover(c *gin.Context) {
 	claims := middleware.GetClaims(c)
 	now := time.Now()
 	upserted := 0
+	failed := 0
 	var results []gin.H
 
 	for _, cl := range clusters {
@@ -196,6 +197,14 @@ func (h *InstanceHandler) Discover(c *gin.Context) {
 					cl.ClusterName, &newInst.ID,
 					fmt.Sprintf("%s:%d", cl.ClusterName, cl.Port),
 					c.ClientIP(), nil)
+			} else {
+				failed++
+				results = append(results, gin.H{
+					"action":   "failed",
+					"instance": cl.ClusterName,
+					"port":     cl.Port,
+					"error":    createErr.Error(),
+				})
 			}
 		} else if err == nil {
 			// Update existing
@@ -223,6 +232,7 @@ func (h *InstanceHandler) Discover(c *gin.Context) {
 		"message":  "discovery complete",
 		"host":     host.Name,
 		"upserted": upserted,
+		"failed":   failed,
 		"clusters": results,
 	})
 }

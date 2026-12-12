@@ -2,9 +2,9 @@
 
 export type UserRole   = 'SuperAdmin' | 'DBA' | 'Operator' | 'Viewer' | 'AccessManager' | 'TempAccessManager'
 export type UserStatus = 'Active' | 'Inactive'
-export type EnvType    = 'Development' | 'UAT' | 'Production'
+export type EnvType    = 'Development' | 'Staging' | 'UAT' | 'Production'
 export type InstanceStatus = 'Online' | 'Offline' | 'Unknown'
-export type RuleType   = 'local' | 'host' | 'hostssl' | 'hostnossl'
+export type RuleType   = 'local' | 'host' | 'hostssl' | 'hostnossl' | 'hostnogssenc' | 'hostgssenc'
 export type AuthMethod = 'trust' | 'reject' | 'md5' | 'scram-sha-256' | 'password' | 'gss' | 'ident' | 'peer' | 'ldap' | 'cert'
 export type TempDurationUnit = 'Minutes' | 'Hours' | 'Days' | 'Weeks' | 'Months'
 

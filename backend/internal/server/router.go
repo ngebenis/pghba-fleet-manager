@@ -214,7 +214,10 @@ func NewRouter(db *gorm.DB, cfg *config.Config) *gin.Engine {
 		p.GET("/health/check",           middleware.RequireRole(models.RoleSuperAdmin, models.RoleDBA), healthH.Check)
 		p.GET("/health/check/:id",       middleware.RequireRole(models.RoleSuperAdmin, models.RoleDBA), healthH.CheckHost)
 		p.GET("/health/history",         middleware.RequireRole(models.RoleSuperAdmin, models.RoleDBA), healthH.GetHistory)
-		p.GET("/rules/conflicts",        conflictH.Detect)
+		// Same exclusion as GET /rules above — TempAccessManager should not
+		// see Access Rules at all, and this endpoint returns full rule data
+		// (database/user/address/method) just like the list does.
+		p.GET("/rules/conflicts",        middleware.RequireRole(models.RoleSuperAdmin, models.RoleDBA, models.RoleOperator, models.RoleViewer, models.RoleAccessManager), conflictH.Detect)
 		p.POST("/settings/purge-audit",  middleware.RequireRole(models.RoleSuperAdmin), settH.PurgeAuditLog)
 		p.GET("/settings/eol-status",    settH.GetEOLStatus)
 		p.GET("/audit",           middleware.RequireRole(models.RoleSuperAdmin, models.RoleDBA), auditH.List)

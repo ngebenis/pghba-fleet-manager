@@ -67,7 +67,10 @@ func (h *RuleHandler) Create(c *gin.Context) {
 		Enabled:     true,
 		CreatedByID: &uid,
 	}
-	h.db.Create(rule)
+	if err := h.db.Create(rule).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to create rule: " + err.Error()})
+		return
+	}
 
 	h.db.Preload("Instance").Preload("Instance.Host").First(rule, "id = ?", rule.ID)
 
@@ -92,7 +95,7 @@ func (h *RuleHandler) Update(c *gin.Context) {
 		return
 	}
 	h.hba.CreateBackup(rule.InstanceID, "before_edit", "auto-backup before edit rule", nil)
-	h.db.Model(&rule).Updates(map[string]interface{}{
+	if err := h.db.Model(&rule).Updates(map[string]interface{}{
 		"rule_type":   req.RuleType,
 		"database":    req.Database,
 		"db_user":     req.DBUser,
@@ -100,7 +103,10 @@ func (h *RuleHandler) Update(c *gin.Context) {
 		"auth_method": req.AuthMethod,
 		"comment":     req.Comment,
 		"rule_order":  req.RuleOrder,
-	})
+	}).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to update rule: " + err.Error()})
+		return
+	}
 	claims := middleware.GetClaims(c)
 	h.audit.Log(&claims.UserID, claims.Username, models.EventEditRule, rule.Address, &rule.InstanceID, "", c.ClientIP(), nil)
 	c.JSON(http.StatusOK, rule)
@@ -175,11 +181,14 @@ func (h *RuleHandler) SetTemporary(c *gin.Context) {
 
 	// Mark rule as temporary
 	comment := fmt.Sprintf("Temporary access — expires %s", expiresAt.UTC().Format(time.RFC3339))
-	h.db.Model(&rule).Updates(map[string]interface{}{
+	if err := h.db.Model(&rule).Updates(map[string]interface{}{
 		"is_temporary": true,
 		"comment":      comment,
 		"enabled":      true,
-	})
+	}).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to mark rule as temporary: " + err.Error()})
+		return
+	}
 
 	// Create temp_access record to track expiry
 	ta := &models.TempAccess{
@@ -191,7 +200,14 @@ func (h *RuleHandler) SetTemporary(c *gin.Context) {
 		ExpiresAt:     expiresAt,
 		Reason:        req.Reason,
 	}
-	h.db.Create(ta)
+	if err := h.db.Create(ta).Error; err != nil {
+		// Without this row the expiry scheduler has nothing to find —
+		// roll the rule back to permanent instead of leaving it flagged
+		// is_temporary with no tracked expiry.
+		h.db.Model(&rule).Update("is_temporary", false)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to create temp access tracking: " + err.Error()})
+		return
+	}
 
 	h.audit.Log(&uid, claims.Username, models.EventGrantTempAccess,
 		rule.Address, &rule.InstanceID,
