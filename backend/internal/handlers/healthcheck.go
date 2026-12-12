@@ -177,26 +177,12 @@ func (h *HealthCheckHandler) checkHost(host models.DBHost) HostHealth {
 }
 
 func (h *HealthCheckHandler) sendOfflineAlert(host models.DBHost, errMsg string) {
-	if !h.cfg.NotifyEnabled {
-		return
-	}
-
-	alerts := []services.TempAccessAlert{{
-		HostName:      host.Name,
-		InstanceLabel: fmt.Sprintf("%s (%s)", host.Name, host.IPAddress),
-		Reason:        fmt.Sprintf("HOST OFFLINE: %s", errMsg),
-	}}
-	_ = alerts
-
-	// Send via Telegram
-	if h.cfg.TelegramToken != "" && h.cfg.TelegramChatID != "" {
-		msg := fmt.Sprintf(
-			"🔴 <b>PGHBA Manager — Host Offline</b>\n\nHost: <code>%s</code>\nIP: <code>%s</code>\nEnv: %s\nError: %s\nTime: %s",
-			host.Name, host.IPAddress, host.Environment, errMsg,
-			time.Now().Format("2006-01-02 15:04:05"),
-		)
-		h.notifier.SendRaw(msg)
-	}
+	msg := fmt.Sprintf(
+		"🔴 <b>PGHBA Manager — Host Offline</b>\n\nHost: <code>%s</code>\nIP: <code>%s</code>\nEnv: %s\nError: %s\nTime: %s",
+		host.Name, host.IPAddress, host.Environment, errMsg,
+		time.Now().Format("2006-01-02 15:04:05"),
+	)
+	h.notifier.SendHostOffline(msg)
 }
 
 func (h *HealthCheckHandler) scanHostInstances(host models.DBHost, privateKey string) {

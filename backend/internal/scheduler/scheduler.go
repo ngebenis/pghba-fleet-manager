@@ -34,7 +34,7 @@ func New(db *gorm.DB, cfg *config.Config) *Scheduler {
 	audit     := services.NewAuditService(db)
 	crypto, _ := services.NewCryptoService(cfg.EncryptionKey)
 	hba       := services.NewHBAServiceWithCrypto(db, audit, crypto)
-	notifier  := services.NewNotifier(cfg)
+	notifier  := services.NewNotifier(cfg, db, crypto)
 	return &Scheduler{
 		cron:       cron.New(),
 		hbaService: hba,
@@ -78,6 +78,14 @@ func (s *Scheduler) Start() {
 	// next tick with no need to re-register anything here.
 	s.cron.AddFunc("@every 1m", func() {
 		s.runDueBackupSchedules()
+	})
+
+	// Backup retention — enforces the "Backup Retention (per instance)"
+	// policy saved on the Settings page daily, same window the auto-backup
+	// job runs in. Falls back to services.DefaultKeepPerInstance until a
+	// policy has actually been saved.
+	s.cron.AddFunc("@every 24h", func() {
+		s.runBackupRetention()
 	})
 
 	s.cron.Start()
@@ -284,6 +292,26 @@ func (s *Scheduler) saveBackupsToTarget(target string, backups []models.HBABacku
 		}
 	}
 	return saved
+}
+
+// runBackupRetention enforces the backup-retention policy saved on the
+// Settings page (or the default, if none has been saved).
+func (s *Scheduler) runBackupRetention() {
+	keep := services.DefaultKeepPerInstance
+	if saved, err := services.LoadBackupRetention(s.db); err != nil {
+		log.Printf("[scheduler] failed to load backup retention settings: %v", err)
+	} else if saved != nil && saved.KeepPerInstance > 0 {
+		keep = saved.KeepPerInstance
+	}
+
+	deleted, err := services.PurgeOldBackups(s.db, keep)
+	if err != nil {
+		log.Printf("[scheduler] backup retention purge failed: %v", err)
+		return
+	}
+	if deleted > 0 {
+		log.Printf("[scheduler] backup retention: purged %d old backup(s) (keep %d per instance)", deleted, keep)
+	}
 }
 
 // runDueBackupSchedules checks every user-managed backup schedule and runs

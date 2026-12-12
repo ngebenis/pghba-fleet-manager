@@ -135,10 +135,22 @@ func (h *UserHandler) ResetPassword(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-	hashed, _ := bcrypt.GenerateFromPassword([]byte(r.NewPassword), 12)
-	h.db.Model(&models.User{}).Where("id = ?", id).Update("password", string(hashed))
+	var user models.User
+	if err := h.db.First(&user, "id = ?", id).Error; err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "user not found"})
+		return
+	}
+	hashed, err := bcrypt.GenerateFromPassword([]byte(r.NewPassword), 12)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to hash password"})
+		return
+	}
+	if err := h.db.Model(&user).Update("password", string(hashed)).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to reset password: " + err.Error()})
+		return
+	}
 	claims := middleware.GetClaims(c)
-	h.audit.Log(&claims.UserID, claims.Username, models.EventEditUser, id.String(), nil, "", c.ClientIP(), map[string]string{"action": "reset_password"})
+	h.audit.Log(&claims.UserID, claims.Username, models.EventEditUser, user.Username, nil, "", c.ClientIP(), map[string]string{"action": "reset_password"})
 	c.JSON(http.StatusOK, gin.H{"message": "password reset"})
 }
 
@@ -154,7 +166,10 @@ func (h *UserHandler) Delete(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "user not found"})
 		return
 	}
-	h.db.Delete(&user)
+	if err := h.db.Delete(&user).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to delete user: " + err.Error()})
+		return
+	}
 	h.audit.Log(&claims.UserID, claims.Username, models.EventDeleteUser, user.Username, nil, "", c.ClientIP(), nil)
 	c.JSON(http.StatusOK, gin.H{"message": "user deleted"})
 }

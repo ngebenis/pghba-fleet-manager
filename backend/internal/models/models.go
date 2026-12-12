@@ -325,3 +325,14 @@ type HBADiff struct {
 }
 
 func (HBADiff) TableName() string { return "hba_diffs" }
+
+// AppSetting — generic key/value store for settings edited from the UI
+// (notification channels, backup retention, ...) that need to persist
+// server-side instead of only in the browser's localStorage.
+type AppSetting struct {
+	Key       string    `gorm:"type:varchar(64);primaryKey" json:"key"`
+	Value     string    `gorm:"type:jsonb"                   json:"value"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+func (AppSetting) TableName() string { return "app_settings" }

@@ -14,13 +14,14 @@ import (
 )
 
 type AuthHandler struct {
-	db    *gorm.DB
-	cfg   *config.Config
-	audit *services.AuditService
+	db       *gorm.DB
+	cfg      *config.Config
+	audit    *services.AuditService
+	notifier *services.Notifier
 }
 
-func NewAuthHandler(db *gorm.DB, cfg *config.Config, audit *services.AuditService) *AuthHandler {
-	return &AuthHandler{db: db, cfg: cfg, audit: audit}
+func NewAuthHandler(db *gorm.DB, cfg *config.Config, audit *services.AuditService, notifier *services.Notifier) *AuthHandler {
+	return &AuthHandler{db: db, cfg: cfg, audit: audit, notifier: notifier}
 }
 
 type loginReq struct {
@@ -38,12 +39,14 @@ func (h *AuthHandler) Login(c *gin.Context) {
 	var user models.User
 	if err := h.db.Where("username = ? AND status = ?", req.Username, models.StatusActive).First(&user).Error; err != nil {
 		h.audit.Log(nil, req.Username, models.EventLoginFailed, req.Username, nil, "", c.ClientIP(), nil)
+		h.notifier.SendLoginFailed(req.Username, c.ClientIP())
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid credentials"})
 		return
 	}
 
 	if err := bcrypt.CompareHashAndPassword([]byte(user.Password), []byte(req.Password)); err != nil {
 		h.audit.Log(nil, req.Username, models.EventLoginFailed, req.Username, nil, "", c.ClientIP(), nil)
+		h.notifier.SendLoginFailed(req.Username, c.ClientIP())
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid credentials"})
 		return
 	}
@@ -124,8 +127,15 @@ func (h *AuthHandler) Refresh(c *gin.Context) {
 		return
 	}
 	var user models.User
-	h.db.First(&user, "id = ?", rt.UserID)
-	token, _ := middleware.GenerateAccessToken(&user, h.cfg)
+	if err := h.db.Where("id = ? AND status = ?", rt.UserID, models.StatusActive).First(&user).Error; err != nil {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid refresh token"})
+		return
+	}
+	token, err := middleware.GenerateAccessToken(&user, h.cfg)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to generate token"})
+		return
+	}
 	c.JSON(http.StatusOK, gin.H{"access_token": token})
 }
 
@@ -192,6 +202,9 @@ func (h *AuthHandler) ChangePassword(c *gin.Context) {
 func (h *AuthHandler) Me(c *gin.Context) {
 	claims := middleware.GetClaims(c)
 	var user models.User
-	h.db.First(&user, "id = ?", claims.UserID)
+	if err := h.db.First(&user, "id = ?", claims.UserID).Error; err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "user not found"})
+		return
+	}
 	c.JSON(http.StatusOK, user)
 }

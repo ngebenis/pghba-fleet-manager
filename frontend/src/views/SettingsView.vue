@@ -673,15 +673,72 @@ async function loadSysInfo() {
   }
 }
 
-function saveRetention() {
-  localStorage.setItem('pghba_retention', String(retentionDays.value))
-  toast.success(`Retention set to ${retentionDays.value} backups per instance`)
+async function loadRetention() {
+  try {
+    const { data } = await api.get('/settings/retention')
+    retentionDays.value = data.keep_per_instance
+    keepBackups.value = data.keep_per_instance
+  } catch (e) {
+    console.error('Failed to load retention settings', e)
+  }
 }
 
-function saveNotif() {
-  // Save to localStorage for now (would be API in production)
-  localStorage.setItem('pghba_notif', JSON.stringify(notif.value))
-  toast.success('Notification settings saved')
+async function saveRetention() {
+  try {
+    await api.put('/settings/retention', { keep_per_instance: retentionDays.value })
+    toast.success(`Retention set to ${retentionDays.value} backups per instance`)
+  } catch (e: any) {
+    toast.error(e.response?.data?.error || 'Failed to save retention settings')
+  }
+}
+
+function notifToPayload() {
+  return {
+    telegram: { enabled: notif.value.telegram, token: notif.value.tg_token, chat_id: notif.value.tg_chat },
+    email: {
+      enabled: notif.value.email, smtp_host: notif.value.smtp_host, smtp_port: notif.value.smtp_port,
+      smtp_from: notif.value.smtp_from, smtp_to: notif.value.smtp_to,
+    },
+    whatsapp: { enabled: notif.value.whatsapp, fonnte_token: notif.value.fonnte_token, phone: notif.value.wa_phone },
+    events: Object.fromEntries(notifEvents.value.map(ev => [ev.key, ev.enabled])),
+  }
+}
+
+function applyNotifSettings(data: any) {
+  notif.value.telegram = data?.telegram?.enabled || false
+  notif.value.tg_token = data?.telegram?.token || ''
+  notif.value.tg_chat = data?.telegram?.chat_id || ''
+  notif.value.email = data?.email?.enabled || false
+  notif.value.smtp_host = data?.email?.smtp_host || ''
+  notif.value.smtp_port = data?.email?.smtp_port || 587
+  notif.value.smtp_from = data?.email?.smtp_from || ''
+  notif.value.smtp_to = data?.email?.smtp_to || ''
+  notif.value.whatsapp = data?.whatsapp?.enabled || false
+  notif.value.fonnte_token = data?.whatsapp?.fonnte_token || ''
+  notif.value.wa_phone = data?.whatsapp?.phone || ''
+  if (data?.events) {
+    for (const ev of notifEvents.value) {
+      if (ev.key in data.events) ev.enabled = data.events[ev.key]
+    }
+  }
+}
+
+async function loadNotifSettings() {
+  try {
+    const { data } = await api.get('/settings/notifications')
+    applyNotifSettings(data)
+  } catch (e) {
+    console.error('Failed to load notification settings', e)
+  }
+}
+
+async function saveNotif() {
+  try {
+    await api.put('/settings/notifications', notifToPayload())
+    toast.success('Notification settings saved')
+  } catch (e: any) {
+    toast.error(e.response?.data?.error || 'Failed to save notification settings')
+  }
 }
 
 async function testTelegram() {
@@ -829,12 +886,11 @@ async function purgeAuditLog() {
 async function purgeBackups() {
   if (!confirm(`Keep only last ${keepBackups.value} backups per instance?\n\nOlder backups will be deleted permanently.`)) return
   try {
-    // Raw SQL purge - keep N latest per instance
-    const { data } = await api.post('/settings/purge-audit', { older_than_days: 0 }) // placeholder
-    toast.success('Old backups purged')
+    const { data } = await api.post('/settings/purge-backups', { keep_per_instance: keepBackups.value })
+    toast.success(`Purged ${data.deleted} old backup(s), keeping last ${data.keep_per_instance} per instance`)
     await loadSysInfo()
-  } catch {
-    toast.error('Purge failed')
+  } catch (e: any) {
+    toast.error(e.response?.data?.error || 'Purge failed')
   }
 }
 
@@ -948,13 +1004,8 @@ onMounted(async () => {
     hosts.value = hostData
     instances.value = instData
   } catch {}
-  // Load saved notif settings
-  const saved = localStorage.getItem('pghba_notif')
-  if (saved) {
-    try { Object.assign(notif.value, JSON.parse(saved)) } catch {}
-  }
-  const savedRetention = localStorage.getItem('pghba_retention')
-  if (savedRetention) retentionDays.value = parseInt(savedRetention)
+  await loadNotifSettings()
+  await loadRetention()
 })
 </script>
 

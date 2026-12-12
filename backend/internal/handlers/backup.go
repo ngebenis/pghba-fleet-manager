@@ -15,14 +15,15 @@ import (
 )
 
 type BackupHandler struct {
-	db     *gorm.DB
-	audit  *services.AuditService
-	hba    *services.HBAService
-	crypto *services.CryptoService
+	db       *gorm.DB
+	audit    *services.AuditService
+	hba      *services.HBAService
+	crypto   *services.CryptoService
+	notifier *services.Notifier
 }
 
-func NewBackupHandler(db *gorm.DB, audit *services.AuditService, hba *services.HBAService, crypto *services.CryptoService) *BackupHandler {
-	return &BackupHandler{db: db, audit: audit, hba: hba, crypto: crypto}
+func NewBackupHandler(db *gorm.DB, audit *services.AuditService, hba *services.HBAService, crypto *services.CryptoService, notifier *services.Notifier) *BackupHandler {
+	return &BackupHandler{db: db, audit: audit, hba: hba, crypto: crypto, notifier: notifier}
 }
 
 func (h *BackupHandler) List(c *gin.Context) {
@@ -69,8 +70,11 @@ func (h *BackupHandler) Create(c *gin.Context) {
 
 	// Get the created backup
 	var backup models.HBABackup
-	h.db.Preload("Instance").Where("instance_id = ? AND trigger_event = 'manual'", iid).
-		Order("created_at DESC").First(&backup)
+	if err := h.db.Preload("Instance").Where("instance_id = ? AND trigger_event = 'manual'", iid).
+		Order("created_at DESC").First(&backup).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "backup created but failed to load it back: " + err.Error()})
+		return
+	}
 
 	h.audit.Log(&uid, claims.Username, models.EventCreateBackup,
 		backup.Filename, &iid,
@@ -107,16 +111,22 @@ func (h *BackupHandler) Restore(c *gin.Context) {
 		fmt.Sprintf("auto-backup before restore to %s", backup.Filename), &uid)
 
 	// Delete all current non-temporary rules for this instance
-	h.db.Where("instance_id = ? AND is_temporary = false", backup.InstanceID).
-		Delete(&models.HBARule{})
+	if err := h.db.Where("instance_id = ? AND is_temporary = false", backup.InstanceID).
+		Delete(&models.HBARule{}).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to clear current rules before restore: " + err.Error()})
+		return
+	}
 
 	// Parse backup content and re-insert rules
-	rules := parseHBAContent(backup.Content, backup.InstanceID)
+	rules := services.ParseHBAContent(backup.Content, backup.InstanceID)
 	imported := 0
+	failed := 0
 	for i := range rules {
 		rules[i].CreatedByID = &uid
 		if err := h.db.Create(&rules[i]).Error; err == nil {
 			imported++
+		} else {
+			failed++
 		}
 	}
 
@@ -127,23 +137,34 @@ func (h *BackupHandler) Restore(c *gin.Context) {
 		writeErr = err.Error()
 	}
 
+	instanceLabel := fmt.Sprintf("%s:%d", backup.Instance.InstanceName, backup.Instance.Port)
 	h.audit.Log(&uid, claims.Username, models.EventRestoreBackup,
 		backup.Filename, &backup.InstanceID,
-		fmt.Sprintf("%s:%d", backup.Instance.InstanceName, backup.Instance.Port),
+		instanceLabel,
 		c.ClientIP(),
 		map[string]interface{}{
 			"backup_id": id,
 			"filename":  backup.Filename,
 			"imported":  imported,
+			"failed":    failed,
 		})
+	h.notifier.SendBackupRestored(instanceLabel, backup.Filename, claims.Username, imported, failed)
 
 	resp := gin.H{
 		"message":  "restore complete",
 		"filename": backup.Filename,
 		"imported": imported,
+		"failed":   failed,
+	}
+	var warnings []string
+	if failed > 0 {
+		warnings = append(warnings, fmt.Sprintf("%d rule(s) from the backup failed to restore", failed))
 	}
 	if writeErr != "" {
-		resp["warning"] = "rules restored but write-back failed: " + writeErr
+		warnings = append(warnings, "write-back to server failed: "+writeErr)
+	}
+	if len(warnings) > 0 {
+		resp["warning"] = strings.Join(warnings, "; ")
 	}
 	c.JSON(http.StatusOK, resp)
 }
@@ -169,59 +190,13 @@ func (h *BackupHandler) Delete(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "not found"})
 		return
 	}
-	h.db.Delete(&backup)
+	if err := h.db.Delete(&backup).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to delete backup: " + err.Error()})
+		return
+	}
 	h.audit.Log(&claims.UserID, claims.Username, models.EventCreateBackup,
 		"deleted: "+backup.Filename, &backup.InstanceID, "", c.ClientIP(), nil)
 	c.JSON(http.StatusOK, gin.H{"message": "backup deleted"})
-}
-
-// parseHBAContent — parse pg_hba.conf content into HBARule slice
-func parseHBAContent(content string, instanceID uuid.UUID) []models.HBARule {
-	var rules []models.HBARule
-	order := 0
-	for _, line := range strings.Split(content, "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		fields := strings.Fields(line)
-		if len(fields) < 4 {
-			continue
-		}
-		ruleType := models.RuleType(fields[0])
-		if ruleType != models.TypeLocal && ruleType != models.TypeHost &&
-			ruleType != models.TypeHostSSL && ruleType != models.TypeHostNoSSL {
-			continue
-		}
-
-		rule := models.HBARule{
-			InstanceID: instanceID,
-			RuleType:   ruleType,
-			Database:   fields[1],
-			DBUser:     fields[2],
-			Enabled:    true,
-			RuleOrder:  order,
-		}
-		order++
-
-		if ruleType == models.TypeLocal {
-			if len(fields) >= 4 {
-				rule.AuthMethod = models.AuthMethod(fields[3])
-			}
-		} else {
-			rule.Address = fields[3]
-			if len(fields) >= 5 {
-				rule.AuthMethod = models.AuthMethod(fields[4])
-			}
-		}
-
-		// Set default
-		if rule.AuthMethod == "" {
-			rule.AuthMethod = models.MethodMD5
-		}
-		rules = append(rules, rule)
-	}
-	return rules
 }
 
 // Preview backup content
@@ -233,20 +208,20 @@ func (h *BackupHandler) Preview(c *gin.Context) {
 		return
 	}
 
-	rules := parseHBAContent(backup.Content, backup.InstanceID)
+	rules := services.ParseHBAContent(backup.Content, backup.InstanceID)
 	expiresIn := ""
 	if time.Since(backup.CreatedAt) < 24*time.Hour {
 		expiresIn = "recent"
 	}
 	c.JSON(http.StatusOK, gin.H{
-		"id":          backup.ID,
-		"filename":    backup.Filename,
-		"created_at":  backup.CreatedAt,
-		"note":        backup.Note,
-		"size":        backup.FileSize,
-		"content":     backup.Content,
-		"rule_count":  len(rules),
-		"expires_in":  expiresIn,
-		"instance":    backup.Instance,
+		"id":         backup.ID,
+		"filename":   backup.Filename,
+		"created_at": backup.CreatedAt,
+		"note":       backup.Note,
+		"size":       backup.FileSize,
+		"content":    backup.Content,
+		"rule_count": len(rules),
+		"expires_in": expiresIn,
+		"instance":   backup.Instance,
 	})
 }

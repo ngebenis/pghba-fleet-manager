@@ -243,7 +243,7 @@ async function load() {
     users.value = filterStatus.value
       ? data.filter(u => u.status === filterStatus.value)
       : data
-  } catch { toast.error('Failed to load users') }
+  } catch (e: any) { toast.error(e.response?.data?.error || 'Failed to load users') }
   finally { loading.value = false }
 }
 
@@ -284,7 +284,7 @@ async function toggleStatus(user: User) {
     await usersApi.update(user.id, { status: newStatus as any })
     user.status = newStatus as any
     toast.success(`${user.username} ${newStatus.toLowerCase()}`)
-  } catch { toast.error('Failed to update status') }
+  } catch (e: any) { toast.error(e.response?.data?.error || 'Failed to update status') }
 }
 
 async function deleteUser(user: User) {
@@ -294,7 +294,7 @@ async function deleteUser(user: User) {
     await usersApi.delete(user.id)
     toast.success('User deleted')
     await load()
-  } catch { toast.error('Failed to delete user') }
+  } catch (e: any) { toast.error(e.response?.data?.error || 'Failed to delete user') }
 }
 
 async function doResetPw() {
@@ -305,7 +305,7 @@ async function doResetPw() {
     await usersApi.resetPassword(resetTarget.value!.id, newPassword.value)
     toast.success(`Password reset for ${resetTarget.value!.username}`)
     resetTarget.value = null
-  } catch { toast.error('Failed to reset password') }
+  } catch (e: any) { toast.error(e.response?.data?.error || 'Failed to reset password') }
 }
 
 onMounted(load)
