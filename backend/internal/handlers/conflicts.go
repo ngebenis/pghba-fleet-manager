@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"net"
 	"net/http"
 	"strings"
 
@@ -167,39 +168,57 @@ func detectConflicts(instanceID string, rules []models.HBARule) []ConflictResult
 	return results
 }
 
-// isBroaderCIDR returns true if cidrA is broader than cidrB
-func isBroaderCIDR(cidrA, cidrB string) bool {
-	if cidrA == "" || cidrB == "" {
-		return false
+// parseAddr turns an HBA address field — a CIDR, a bare IP (implicit /32 or
+// /128), or the "all" keyword — into a net.IPNet so overlap/containment can
+// be checked with real CIDR math instead of comparing octet strings.
+func parseAddr(addr string) (*net.IPNet, bool) {
+	addr = strings.TrimSpace(addr)
+	if addr == "" {
+		return nil, false
 	}
-	partsA := strings.Split(cidrA, "/")
-	partsB := strings.Split(cidrB, "/")
-	if len(partsA) != 2 || len(partsB) != 2 {
-		return false
+	if addr == "all" {
+		return &net.IPNet{IP: net.IPv4zero, Mask: net.CIDRMask(0, 32)}, true
 	}
-	// Simpler check: same prefix family, A has shorter prefix = broader
-	prefixA := partsA[1]
-	prefixB := partsB[1]
-	// Convert to int comparison
-	a, b := 0, 0
-	for _, c := range prefixA { a = a*10 + int(c-'0') }
-	for _, c := range prefixB { b = b*10 + int(c-'0') }
-	return a < b && strings.HasPrefix(partsB[0], partsA[0][:min3(len(partsA[0]), 7)])
+	if !strings.Contains(addr, "/") {
+		ip := net.ParseIP(addr)
+		if ip == nil {
+			return nil, false
+		}
+		if ip4 := ip.To4(); ip4 != nil {
+			return &net.IPNet{IP: ip4, Mask: net.CIDRMask(32, 32)}, true
+		}
+		return &net.IPNet{IP: ip, Mask: net.CIDRMask(128, 128)}, true
+	}
+	_, ipnet, err := net.ParseCIDR(addr)
+	if err != nil {
+		return nil, false
+	}
+	return ipnet, true
 }
 
-// addressOverlaps checks if two CIDR addresses could overlap
-func addressOverlaps(a, b string) bool {
-	if a == b { return true }
-	partsA := strings.Split(a, "/")
-	partsB := strings.Split(b, "/")
-	if len(partsA) < 1 || len(partsB) < 1 { return false }
-	// Simple: check if one is prefix of other
-	ipA := strings.Split(partsA[0], ".")
-	ipB := strings.Split(partsB[0], ".")
-	if len(ipA) >= 3 && len(ipB) >= 3 {
-		return ipA[0] == ipB[0] && ipA[1] == ipB[1] && ipA[2] == ipB[2]
+// isBroaderCIDR returns true if cidrA strictly contains all of cidrB's range.
+func isBroaderCIDR(cidrA, cidrB string) bool {
+	netA, okA := parseAddr(cidrA)
+	netB, okB := parseAddr(cidrB)
+	if !okA || !okB {
+		return false
 	}
-	return false
+	prefixA, _ := netA.Mask.Size()
+	prefixB, _ := netB.Mask.Size()
+	return prefixA < prefixB && netA.Contains(netB.IP)
+}
+
+// addressOverlaps checks if two addresses' CIDR ranges intersect.
+func addressOverlaps(a, b string) bool {
+	if a == b {
+		return true
+	}
+	netA, okA := parseAddr(a)
+	netB, okB := parseAddr(b)
+	if !okA || !okB {
+		return false
+	}
+	return netA.Contains(netB.IP) || netB.Contains(netA.IP)
 }
 
 func instLabel(r models.HBARule) string {
@@ -216,9 +235,3 @@ func itoa2(n int) string {
 	return result
 }
 
-
-
-func min3(a, b int) int {
-	if a < b { return a }
-	return b
-}

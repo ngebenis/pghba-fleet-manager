@@ -85,7 +85,7 @@ func (s *Scheduler) Start() {
 }
 
 func (s *Scheduler) checkAndExpireTempRules() {
-	count, err := s.hbaService.DisableExpiredTempRules(s.cfg.TempAccessAction)
+	count, failedWriteBacks, err := s.hbaService.DisableExpiredTempRules(s.cfg.TempAccessAction)
 	if err != nil {
 		log.Printf("[scheduler] error checking expired temp rules: %v", err)
 		return
@@ -97,6 +97,18 @@ func (s *Scheduler) checkAndExpireTempRules() {
 		if len(expired) > 0 {
 			s.notifier.SendTempAccessExpired(expired)
 		}
+	}
+	if len(failedWriteBacks) > 0 {
+		ids := make([]string, len(failedWriteBacks))
+		for i, id := range failedWriteBacks {
+			ids[i] = id.String()
+		}
+		msg := fmt.Sprintf(
+			"ALERT: pg_hba.conf write-back failed (even after retry) for %d instance(s) after temp-access expiry — the expired rule(s) may still be LIVE on the server: %s",
+			len(failedWriteBacks), strings.Join(ids, ", "),
+		)
+		log.Printf("[scheduler] %s", msg)
+		s.notifier.SendRaw(msg)
 	}
 }
 

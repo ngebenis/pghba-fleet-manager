@@ -46,8 +46,17 @@ func (h *HostHandler) sharedSSHKeyHost() (*models.DBHost, error) {
 }
 
 func (h *HostHandler) List(c *gin.Context) {
+	query := h.db
+	if env := c.Query("environment"); env != "" {
+		query = query.Where("environment = ?", env)
+	}
+	if active := c.Query("active"); active != "" {
+		if parsed, err := strconv.ParseBool(active); err == nil {
+			query = query.Where("active = ?", parsed)
+		}
+	}
 	var hosts []models.DBHost
-	h.db.Find(&hosts)
+	query.Find(&hosts)
 
 	type HostWithInstances struct {
 		models.DBHost

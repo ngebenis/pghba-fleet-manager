@@ -97,7 +97,7 @@
             </td>
             <td>
               <button
-                v-if="!ta.revoked && !isExpired(ta)"
+                v-if="!ta.revoked"
                 class="btn btn-danger btn-sm"
                 @click="revoke(ta.id)"
               >
@@ -340,6 +340,7 @@ function remaining(expiresAt: string): string {
 function progressPct(ta: any): number {
   const start = new Date(ta.created_at).getTime()
   const end   = new Date(ta.expires_at).getTime()
+  if (end <= start) return 100
   const now   = Date.now()
   return Math.max(0, Math.min(100, ((now - start) / (end - start)) * 100))
 }

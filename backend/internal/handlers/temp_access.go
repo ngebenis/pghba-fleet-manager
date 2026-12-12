@@ -201,13 +201,19 @@ func (h *TempAccessHandler) Revoke(c *gin.Context) {
 	}
 	claims := middleware.GetClaims(c)
 	now := time.Now()
-	h.db.Model(&ta).Updates(map[string]interface{}{
+	if err := h.db.Model(&ta).Updates(map[string]interface{}{
 		"revoked":       true,
 		"revoked_by_id": claims.UserID,
 		"revoked_at":    now,
-	})
+	}).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to revoke temp access: " + err.Error()})
+		return
+	}
 	// Disable rule
-	h.db.Model(&models.HBARule{}).Where("id = ?", ta.RuleID).Update("enabled", false)
+	if err := h.db.Model(&models.HBARule{}).Where("id = ?", ta.RuleID).Update("enabled", false).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to disable rule: " + err.Error()})
+		return
+	}
 
 	// Write-back pg_hba.conf setelah revoke — synchronous, dan kegagalannya
 	// dikembalikan jelas ke caller. Ini security-sensitive: kalau write-back

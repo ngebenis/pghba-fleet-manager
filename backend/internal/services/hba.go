@@ -25,7 +25,12 @@ func NewHBAServiceWithCrypto(db *gorm.DB, audit *AuditService, crypto *CryptoSer
 	return &HBAService{db: db, audit: audit, crypto: crypto}
 }
 
-// RenderHBAContent generates the full pg_hba.conf content from DB rules
+// RenderHBAContent generates the full pg_hba.conf content from DB rules.
+// Delegates to the same renderHBAContent used by the live write-back path
+// (hba_writer.go) so a backup is always byte-identical to what was actually
+// written to the server — these used to be two independently maintained
+// implementations that had already drifted (different header text, different
+// whitespace).
 func (s *HBAService) RenderHBAContent(instanceID uuid.UUID) (string, error) {
 	var rules []models.HBARule
 	if err := s.db.
@@ -34,27 +39,7 @@ func (s *HBAService) RenderHBAContent(instanceID uuid.UUID) (string, error) {
 		Find(&rules).Error; err != nil {
 		return "", err
 	}
-
-	var sb strings.Builder
-	sb.WriteString("# pg_hba.conf — managed by PGHBA Manager\n")
-	sb.WriteString(fmt.Sprintf("# Generated: %s\n\n", time.Now().UTC().Format(time.RFC3339)))
-	sb.WriteString("# TYPE  DATABASE        USER            ADDRESS                 METHOD\n\n")
-
-	for _, r := range rules {
-		if r.Comment != "" {
-			sb.WriteString("# " + r.Comment + "\n")
-		}
-		prefix := ""
-		if !r.Enabled {
-			prefix = "# "
-		}
-		if r.RuleType == models.TypeLocal {
-			sb.WriteString(fmt.Sprintf("%slocal\t%s\t%s\t\t%s\n", prefix, r.Database, r.DBUser, r.AuthMethod))
-		} else {
-			sb.WriteString(fmt.Sprintf("%s%s\t%s\t%s\t%s\t%s\n", prefix, r.RuleType, r.Database, r.DBUser, r.Address, r.AuthMethod))
-		}
-	}
-	return sb.String(), nil
+	return renderHBAContent(rules), nil
 }
 
 // CreateBackup saves a timestamped backup of the current content
@@ -80,13 +65,19 @@ func (s *HBAService) CreateBackup(instanceID uuid.UUID, triggerEvent string, not
 	return s.db.Create(backup).Error
 }
 
-// DisableExpiredTempRules finds expired temp rules, disables them, and writes back to pg_hba.conf
-func (s *HBAService) DisableExpiredTempRules(action string) (int, error) {
+// DisableExpiredTempRules finds expired temp rules, disables them, and writes
+// back to pg_hba.conf. Returns the number of rules expired and the IDs of any
+// instance whose write-back failed even after a retry — this runs unattended
+// from the scheduler with no human watching, so the caller must surface that
+// list (e.g. an alert) rather than let it only reach a log line: a failed
+// write-back here means an expired rule is still physically live on the
+// server with nothing else in the app pointing that out.
+func (s *HBAService) DisableExpiredTempRules(action string) (int, []uuid.UUID, error) {
 	var expired []models.TempAccess
 	if err := s.db.
 		Where("expires_at <= NOW() AND revoked = false").
 		Find(&expired).Error; err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 
 	count := 0
@@ -95,10 +86,14 @@ func (s *HBAService) DisableExpiredTempRules(action string) (int, error) {
 
 	for _, ta := range expired {
 		tx := s.db.Begin()
-		tx.Model(&ta).Updates(map[string]interface{}{
+		if err := tx.Model(&ta).Updates(map[string]interface{}{
 			"revoked":    true,
 			"revoked_at": time.Now(),
-		})
+		}).Error; err != nil {
+			tx.Rollback()
+			log.Printf("[scheduler] failed to mark temp access %s revoked: %v", ta.ID, err)
+			continue
+		}
 
 		// Only hard-delete a rule on expiry if it was created brand new by the
 		// Grant Temp Access flow. Pre-existing rules later marked temporary via
@@ -106,15 +101,27 @@ func (s *HBAService) DisableExpiredTempRules(action string) (int, error) {
 		// default to rule_order 0 just like grant-created rules, so that field
 		// can't be used to tell the two apart (see created_for_temp_access).
 		var createdForTempAccess bool
-		tx.Raw("SELECT created_for_temp_access FROM hba_rules WHERE id = ?", ta.RuleID).Scan(&createdForTempAccess)
+		if err := tx.Raw("SELECT created_for_temp_access FROM hba_rules WHERE id = ?", ta.RuleID).
+			Scan(&createdForTempAccess).Error; err != nil {
+			log.Printf("[scheduler] failed to read created_for_temp_access for rule %s: %v", ta.RuleID, err)
+		}
 		if action == "delete" && createdForTempAccess {
-			tx.Delete(&models.HBARule{}, "id = ?", ta.RuleID)
+			if err := tx.Delete(&models.HBARule{}, "id = ?", ta.RuleID).Error; err != nil {
+				tx.Rollback()
+				log.Printf("[scheduler] failed to delete expired rule %s: %v", ta.RuleID, err)
+				continue
+			}
 		} else {
 			// Existing rule that was set temporary — just disable it
-			tx.Model(&models.HBARule{}).Where("id = ?", ta.RuleID).Update("enabled", false)
+			if err := tx.Model(&models.HBARule{}).Where("id = ?", ta.RuleID).Update("enabled", false).Error; err != nil {
+				tx.Rollback()
+				log.Printf("[scheduler] failed to disable expired rule %s: %v", ta.RuleID, err)
+				continue
+			}
 		}
 
 		if err := tx.Commit().Error; err != nil {
+			log.Printf("[scheduler] failed to commit expiry for temp access %s: %v", ta.ID, err)
 			continue
 		}
 
@@ -126,16 +133,25 @@ func (s *HBAService) DisableExpiredTempRules(action string) (int, error) {
 		count++
 	}
 
-	// Write-back pg_hba.conf for each affected instance
+	// Write-back pg_hba.conf for each affected instance. SSH/network blips
+	// are the common failure mode here, so retry once before giving up and
+	// reporting the instance to the caller.
+	var failedWriteBacks []uuid.UUID
 	for instanceID := range affectedInstances {
-		if err := s.writeBackToServer(instanceID); err != nil {
-			log.Printf("[scheduler] write-back failed for instance %s: %v", instanceID, err)
+		err := s.writeBackToServer(instanceID)
+		if err != nil {
+			log.Printf("[scheduler] write-back failed for instance %s, retrying once: %v", instanceID, err)
+			err = s.writeBackToServer(instanceID)
+		}
+		if err != nil {
+			log.Printf("[scheduler] write-back failed for instance %s after retry: %v", instanceID, err)
+			failedWriteBacks = append(failedWriteBacks, instanceID)
 		} else {
 			log.Printf("[scheduler] pg_hba.conf updated for instance %s", instanceID)
 		}
 	}
 
-	return count, nil
+	return count, failedWriteBacks, nil
 }
 
 // writeBackToServer writes rules to pg_hba.conf via SSH and reloads PostgreSQL

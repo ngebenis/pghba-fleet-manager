@@ -805,8 +805,12 @@ async function doWriteReload() {
 }
 
 onMounted(async () => {
-  const { data } = await instancesApi.list()
-  instances.value = data
+  try {
+    const { data } = await instancesApi.list()
+    instances.value = data
+  } catch {
+    toast.error('Failed to load instances')
+  }
   await load()
 })
 </script>

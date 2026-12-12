@@ -27,10 +27,10 @@
 
     <!-- Host Grid -->
     <div v-else class="host-grid">
-      <div v-for="host in hosts" :key="host.id" class="host-card" @click="openDetail(host)">
+      <div v-for="host in filteredHosts" :key="host.id" class="host-card" @click="openDetail(host)">
         <div class="host-card-header">
           <div style="display:flex;align-items:center;gap:8px">
-            <span :class="['dot', host.is_active !== false ? 'dot-green' : 'dot-red']"></span>
+            <span :class="['dot', host.active !== false ? 'dot-green' : 'dot-red']"></span>
             <span class="host-name">{{ host.name }}</span>
           </div>
           <span :class="['badge', envBadge(host.environment)]">{{ host.environment }}</span>
@@ -91,7 +91,7 @@
         <div class="modal" style="width:600px;max-height:80vh;display:flex;flex-direction:column">
           <div class="modal-header">
             <div class="modal-title">
-              <span :class="['dot', detailHost.is_active !== false ? 'dot-green' : 'dot-red']"></span>
+              <span :class="['dot', detailHost.active !== false ? 'dot-green' : 'dot-red']"></span>
               {{ detailHost.name }}
             </div>
             <button class="btn btn-ghost btn-sm" @click="detailHost = null"><i class="ti ti-x"></i></button>
@@ -105,7 +105,7 @@
                 <div class="detail-value"><span :class="['badge', envBadge(detailHost.environment)]">{{ detailHost.environment }}</span></div>
               </div>
               <div class="detail-item"><div class="detail-label">Status</div>
-                <div class="detail-value"><span :class="['badge', detailHost.is_active !== false ? 'badge-green' : 'badge-red']">{{ detailHost.is_active !== false ? 'Active' : 'Inactive' }}</span></div>
+                <div class="detail-value"><span :class="['badge', detailHost.active !== false ? 'badge-green' : 'badge-red']">{{ detailHost.active !== false ? 'Active' : 'Inactive' }}</span></div>
               </div>
               <div class="detail-item">
                 <div class="detail-label">PG Versions</div>
@@ -445,7 +445,9 @@ async function deleteHost(host: DBHost) {
     await hostsApi.delete(host.id)
     toast.success('Host deleted')
     await load()
-  } catch { toast.error('Failed to delete host') }
+  } catch (e: any) {
+    toast.error(e.response?.data?.error || 'Failed to delete host')
+  }
 }
 
 async function resetHostKey(host: DBHost) {
