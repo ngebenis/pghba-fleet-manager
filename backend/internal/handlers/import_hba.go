@@ -63,7 +63,11 @@ func (h *InstanceHandler) ImportHBA(c *gin.Context) {
 	})
 }
 
-// BulkImportHBA — import pg_hba.conf dari semua instances sekaligus
+// BulkImportHBA — import pg_hba.conf dari semua instances sekaligus.
+// Instance-instance pada host yang sama berbagi SATU koneksi SSH (lihat
+// importHBAWithClient) — dengan fleet yang punya puluhan instance per host,
+// membuka koneksi terpisah untuk tiap instance (perilaku lama) membuat bulk
+// import lambat dan gampang kena timeout di sisi klien/proxy.
 func (h *InstanceHandler) BulkImportHBA(c *gin.Context) {
 	type BulkReq struct {
 		HostID string `json:"host_id"` // optional — filter by host
@@ -99,39 +103,17 @@ func (h *InstanceHandler) BulkImportHBA(c *gin.Context) {
 	totalFailed := 0
 	totalErrors := 0
 
+	// Kelompokkan per host, urutan stabil (biar hasil deterministik).
+	var hostOrder []uuid.UUID
+	byHost := map[uuid.UUID][]models.PGInstance{}
 	for _, inst := range instances {
-		r := InstanceResult{
-			InstanceName: inst.InstanceName,
-			Port:         inst.Port,
-			HostName:     inst.Host.Name,
-			HBAPath:      inst.HBAPath,
+		if _, seen := byHost[inst.HostID]; !seen {
+			hostOrder = append(hostOrder, inst.HostID)
 		}
+		byHost[inst.HostID] = append(byHost[inst.HostID], inst)
+	}
 
-		if inst.Host.SSHKey == "" {
-			r.Error = "no SSH key"
-			r.Status = "skipped"
-			totalErrors++
-			results = append(results, r)
-			continue
-		}
-
-		result, err := importHBAForInstance(h.db, h.crypto, h.audit, &inst, c.ClientIP())
-		if err != nil {
-			r.Error = err.Error()
-			r.Status = "error"
-			totalErrors++
-		} else {
-			r.Imported = result["imported"].(int)
-			r.Skipped = result["skipped"].(int)
-			r.Failed = result["failed"].(int)
-			r.Status = "success"
-			totalImported += r.Imported
-			totalSkipped += r.Skipped
-			totalFailed += r.Failed
-		}
-
-		results = append(results, r)
-
+	logInstance := func(inst models.PGInstance, r InstanceResult) {
 		h.audit.Log(
 			&claims.UserID, claims.Username,
 			models.EventAddRule,
@@ -141,6 +123,74 @@ func (h *InstanceHandler) BulkImportHBA(c *gin.Context) {
 			c.ClientIP(),
 			map[string]interface{}{"imported": r.Imported, "skipped": r.Skipped, "failed": r.Failed},
 		)
+	}
+
+	for _, hostID := range hostOrder {
+		hostInstances := byHost[hostID]
+		host := hostInstances[0].Host
+
+		if host.SSHKey == "" {
+			for _, inst := range hostInstances {
+				r := InstanceResult{InstanceName: inst.InstanceName, Port: inst.Port, HostName: host.Name, HBAPath: inst.HBAPath, Error: "no SSH key", Status: "skipped"}
+				totalErrors++
+				results = append(results, r)
+			}
+			continue
+		}
+
+		privateKey, err := h.crypto.Decrypt(host.SSHKey)
+		if err != nil {
+			for _, inst := range hostInstances {
+				r := InstanceResult{InstanceName: inst.InstanceName, Port: inst.Port, HostName: host.Name, HBAPath: inst.HBAPath, Error: "failed to decrypt SSH key", Status: "error"}
+				totalErrors++
+				results = append(results, r)
+			}
+			continue
+		}
+
+		sshClient, err := services.ConnectToHost(h.db, host.ID, host.IPAddress, host.SSHPort, host.SSHUser, privateKey, host.SSHHostKeyFingerprint)
+		if err != nil {
+			for _, inst := range hostInstances {
+				r := InstanceResult{InstanceName: inst.InstanceName, Port: inst.Port, HostName: host.Name, HBAPath: inst.HBAPath, Error: "SSH connection failed: " + err.Error(), Status: "error"}
+				totalErrors++
+				results = append(results, r)
+			}
+			continue
+		}
+
+		if perr := sshClient.RequireNonPostgresUser(); perr != nil {
+			for _, inst := range hostInstances {
+				r := InstanceResult{InstanceName: inst.InstanceName, Port: inst.Port, HostName: host.Name, HBAPath: inst.HBAPath, Error: perr.Error(), Status: "error"}
+				totalErrors++
+				results = append(results, r)
+			}
+			sshClient.Close()
+			continue
+		}
+
+		for _, inst := range hostInstances {
+			r := InstanceResult{InstanceName: inst.InstanceName, Port: inst.Port, HostName: host.Name, HBAPath: inst.HBAPath}
+
+			result, err := importHBAWithClient(h.db, sshClient, &inst)
+			if err != nil {
+				r.Error = err.Error()
+				r.Status = "error"
+				totalErrors++
+			} else {
+				r.Imported = result["imported"].(int)
+				r.Skipped = result["skipped"].(int)
+				r.Failed = result["failed"].(int)
+				r.Status = "success"
+				totalImported += r.Imported
+				totalSkipped += r.Skipped
+				totalFailed += r.Failed
+			}
+
+			results = append(results, r)
+			logInstance(inst, r)
+		}
+
+		sshClient.Close()
 	}
 
 	c.JSON(http.StatusOK, gin.H{
@@ -154,7 +204,8 @@ func (h *InstanceHandler) BulkImportHBA(c *gin.Context) {
 	})
 }
 
-// importHBAForInstance — shared logic untuk import satu instance
+// importHBAForInstance — import satu instance, membuka (dan menutup) koneksi
+// SSH-nya sendiri. Dipakai oleh endpoint single-instance Import.
 func importHBAForInstance(
 	db *gorm.DB,
 	crypto *services.CryptoService,
@@ -178,6 +229,21 @@ func importHBAForInstance(
 		return nil, perr
 	}
 
+	return importHBAWithClient(db, sshClient, inst)
+}
+
+// importHBAWithClient — logika baca+parse+insert yang sama, tapi memakai
+// koneksi SSH yang SUDAH terbuka (tidak membuat atau menutup koneksi
+// sendiri). Dipakai oleh BulkImportHBA agar instance-instance pada host yang
+// sama berbagi satu koneksi SSH, bukan satu koneksi per instance — dengan
+// puluhan instance per host (umum di fleet ini), itu bisa memangkas jumlah
+// handshake SSH sampai puluhan kali lipat, yang sebelumnya membuat bulk
+// import lambat dan gampang kena timeout.
+func importHBAWithClient(
+	db *gorm.DB,
+	sshClient *services.SSHClient,
+	inst *models.PGInstance,
+) (map[string]interface{}, error) {
 	// cat via sudo agar jalan dari user non-postgres.
 	content, err := sshClient.RunAsPostgres("cat " + services.ShellQuotePath(inst.HBAPath))
 	if err != nil {

@@ -741,7 +741,10 @@ async function doBulkImport() {
   bulkImporting.value = true
   try {
     const payload = bulkHostFilter.value ? { host_id: bulkHostFilter.value } : {}
-    const { data } = await api.post('/instances/bulk-import', payload)
+    // Bulk import can touch dozens of hosts sequentially — the default
+    // 15s client timeout was firing well before the backend finished,
+    // surfacing as a generic "Bulk import failed" with no real error.
+    const { data } = await api.post('/instances/bulk-import', payload, { timeout: 600000 })
     bulkResult.value = data
     if (data.total_imported > 0) {
       toast.success(`Bulk import: ${data.total_imported} rules imported from ${data.total_instances} instances`)
@@ -774,7 +777,9 @@ async function doBulkApply() {
     } else {
       payload.environment = bulkApplyFilter.value.environment
     }
-    const { data } = await api.post('/instances/bulk-apply', payload)
+    // Same reasoning as bulk-import: this can run WriteAndReload across
+    // many instances sequentially, well past the default client timeout.
+    const { data } = await api.post('/instances/bulk-apply', payload, { timeout: 600000 })
     bulkApplyResult.value = data
     if (data.failed === 0) {
       toast.success(`Bulk apply: ${data.success} instances updated successfully`)
