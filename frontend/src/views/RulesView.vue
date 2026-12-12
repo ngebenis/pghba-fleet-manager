@@ -658,9 +658,13 @@ async function saveOrder() {
   savingOrder.value = true
   try {
     const payload = dragRules.value.map((r, i) => ({ id: r.id, order: i }))
-    await api.post('/rules/reorder', { rules: payload })
+    const { data } = await api.post('/rules/reorder', { rules: payload })
     dragRules.value.forEach((r, i) => { r.rule_order = i })
-    toast.success('Rule order saved — pg_hba.conf updated')
+    if (data.failed > 0) {
+      toast.error(`Rule order saved, but ${data.failed} rule(s) failed to update`)
+    } else {
+      toast.success('Rule order saved — pg_hba.conf update queued')
+    }
   } catch (e: any) {
     toast.error(e.response?.data?.error || 'Failed to save order')
   } finally {

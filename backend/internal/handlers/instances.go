@@ -208,14 +208,23 @@ func (h *InstanceHandler) Discover(c *gin.Context) {
 			}
 		} else if err == nil {
 			// Update existing
-			h.db.Model(&existing).Updates(map[string]interface{}{
+			if updateErr := h.db.Model(&existing).Updates(map[string]interface{}{
 				"instance_name":  cl.ClusterName,
 				"pg_version":     cl.Version,
 				"data_directory": cl.DataDir,
 				"hba_path":       cl.HBAPath,
 				"status":         instStatus,
 				"last_scan":      now,
-			})
+			}).Error; updateErr != nil {
+				failed++
+				results = append(results, gin.H{
+					"action":   "failed",
+					"instance": cl.ClusterName,
+					"port":     cl.Port,
+					"error":    updateErr.Error(),
+				})
+				continue
+			}
 			upserted++
 			results = append(results, gin.H{
 				"action":   "updated",
@@ -272,10 +281,13 @@ func (h *InstanceHandler) Scan(c *gin.Context) {
 		}
 	}
 
-	h.db.Model(&inst).Updates(map[string]interface{}{
+	if err := h.db.Model(&inst).Updates(map[string]interface{}{
 		"status":    newStatus,
 		"last_scan": now,
-	})
+	}).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to save scan result: " + err.Error()})
+		return
+	}
 
 	c.JSON(http.StatusOK, gin.H{
 		"instance":   inst.InstanceName,
@@ -300,7 +312,10 @@ func (h *InstanceHandler) ScanAll(c *gin.Context) {
 
 	hid, _ := uuid.Parse(r.HostID)
 	var host models.DBHost
-	h.db.First(&host, "id = ?", hid)
+	if err := h.db.First(&host, "id = ?", hid).Error; err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "host not found"})
+		return
+	}
 
 	var instances []models.PGInstance
 	h.db.Where("host_id = ?", hid).Find(&instances)
@@ -344,16 +359,18 @@ func (h *InstanceHandler) ScanAll(c *gin.Context) {
 			}
 		}
 
-		h.db.Model(&inst).Updates(map[string]interface{}{
-			"status":    status,
-			"last_scan": now,
-		})
-
-		results = append(results, gin.H{
+		entry := gin.H{
 			"instance": inst.InstanceName,
 			"port":     inst.Port,
 			"status":   status,
-		})
+		}
+		if err := h.db.Model(&inst).Updates(map[string]interface{}{
+			"status":    status,
+			"last_scan": now,
+		}).Error; err != nil {
+			entry["save_error"] = err.Error()
+		}
+		results = append(results, entry)
 	}
 
 	c.JSON(http.StatusOK, gin.H{

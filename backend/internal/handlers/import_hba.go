@@ -252,7 +252,7 @@ func importHBAWithClient(
 
 	if content == "" {
 		return map[string]interface{}{
-			"imported": 0, "skipped": 0, "rules": []interface{}{},
+			"imported": 0, "skipped": 0, "failed": 0, "rules": []interface{}{},
 		}, nil
 	}
 

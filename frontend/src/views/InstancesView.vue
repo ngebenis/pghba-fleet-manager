@@ -723,14 +723,18 @@ async function doWriteReload() {
 
 async function refreshAll() {
   toast.info('Scanning all instances...')
+  let failed = 0
   for (const inst of instances.value) {
     try {
       const { data } = await api.post(`/instances/${inst.id}/scan`)
       inst.status    = data.status
       inst.last_scan = data.scanned_at
-    } catch {}
+    } catch {
+      failed++
+    }
   }
-  toast.success('Status refreshed')
+  if (failed > 0) toast.error(`Status refreshed — ${failed} instance(s) failed to scan`)
+  else toast.success('Status refreshed')
 }
 
 function discoverAll() {

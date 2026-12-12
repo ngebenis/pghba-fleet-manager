@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"fmt"
+	"log"
 	"net/http"
 	"time"
 
@@ -120,7 +121,10 @@ func (h *RuleHandler) Delete(c *gin.Context) {
 		return
 	}
 	h.hba.CreateBackup(rule.InstanceID, "before_delete", "auto-backup before delete rule", nil)
-	h.db.Delete(&rule)
+	if err := h.db.Delete(&rule).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to delete rule: " + err.Error()})
+		return
+	}
 	claims := middleware.GetClaims(c)
 	h.audit.Log(&claims.UserID, claims.Username, models.EventDeleteRule, rule.Address, &rule.InstanceID, "", c.ClientIP(), nil)
 	c.JSON(http.StatusOK, gin.H{"message": "rule deleted"})
@@ -133,7 +137,10 @@ func (h *RuleHandler) Enable(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "rule not found"})
 		return
 	}
-	h.db.Model(&rule).Update("enabled", true)
+	if err := h.db.Model(&rule).Update("enabled", true).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to enable rule: " + err.Error()})
+		return
+	}
 	claims := middleware.GetClaims(c)
 	h.audit.Log(&claims.UserID, claims.Username, models.EventEnableRule, rule.Address, &rule.InstanceID, "", c.ClientIP(), nil)
 	c.JSON(http.StatusOK, gin.H{"enabled": true})
@@ -146,7 +153,10 @@ func (h *RuleHandler) Disable(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "rule not found"})
 		return
 	}
-	h.db.Model(&rule).Update("enabled", false)
+	if err := h.db.Model(&rule).Update("enabled", false).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to disable rule: " + err.Error()})
+		return
+	}
 	claims := middleware.GetClaims(c)
 	h.audit.Log(&claims.UserID, claims.Username, models.EventDisableRule, rule.Address, &rule.InstanceID, "", c.ClientIP(), nil)
 	c.JSON(http.StatusOK, gin.H{"enabled": false})
@@ -257,9 +267,13 @@ func (h *RuleHandler) Reorder(c *gin.Context) {
 	}
 	claims := middleware.GetClaims(c)
 
+	failed := 0
 	for _, item := range req.Rules {
-		h.db.Model(&models.HBARule{}).Where("id = ?", item.ID).
-			Update("rule_order", item.Order)
+		if err := h.db.Model(&models.HBARule{}).Where("id = ?", item.ID).
+			Update("rule_order", item.Order).Error; err != nil {
+			failed++
+			log.Printf("[rules] reorder: failed to update rule_order for rule %s: %v", item.ID, err)
+		}
 	}
 
 	// Get instance_id from first rule for write-back
@@ -267,17 +281,20 @@ func (h *RuleHandler) Reorder(c *gin.Context) {
 		var rule models.HBARule
 		if err := h.db.First(&rule, "id = ?", req.Rules[0].ID).Error; err == nil {
 			uid := claims.UserID
+			instanceID := rule.InstanceID
 			go func() {
-				h.writer.WriteAndReload(rule.InstanceID, &uid, claims.Username, c.ClientIP())
+				if err := h.writer.WriteAndReload(instanceID, &uid, claims.Username, c.ClientIP()); err != nil {
+					log.Printf("[rules] reorder: write-back to pg_hba.conf failed for instance %s: %v", instanceID, err)
+				}
 			}()
 		}
 	}
 
 	h.audit.Log(&claims.UserID, claims.Username, models.EventEditRule,
 		"reorder rules", nil, "", c.ClientIP(),
-		map[string]interface{}{"count": len(req.Rules)})
+		map[string]interface{}{"count": len(req.Rules), "failed": failed})
 
-	c.JSON(http.StatusOK, gin.H{"message": "rules reordered", "count": len(req.Rules)})
+	c.JSON(http.StatusOK, gin.H{"message": "rules reordered", "count": len(req.Rules), "failed": failed})
 }
 
 // CloneRules — copy rules dari instance A ke instance B
@@ -335,7 +352,10 @@ func (h *RuleHandler) CloneRules(c *gin.Context) {
 
 	// If overwrite: delete existing non-temporary rules in target
 	if req.OverwriteExisting {
-		h.db.Where("instance_id = ? AND is_temporary = false", dstID).Delete(&models.HBARule{})
+		if err := h.db.Where("instance_id = ? AND is_temporary = false", dstID).Delete(&models.HBARule{}).Error; err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to clear existing rules on target: " + err.Error()})
+			return
+		}
 	}
 
 	cloned := 0
@@ -377,7 +397,9 @@ func (h *RuleHandler) CloneRules(c *gin.Context) {
 	// Write-back if requested
 	if req.WriteBack && cloned > 0 {
 		go func() {
-			h.writer.WriteAndReload(dstID, &uid, claims.Username, c.ClientIP())
+			if err := h.writer.WriteAndReload(dstID, &uid, claims.Username, c.ClientIP()); err != nil {
+				log.Printf("[rules] clone: write-back to pg_hba.conf failed for instance %s: %v", dstID, err)
+			}
 		}()
 	}
 
