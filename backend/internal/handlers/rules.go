@@ -36,14 +36,14 @@ func (h *RuleHandler) List(c *gin.Context) {
 }
 
 type createRuleReq struct {
-	InstanceID  string            `json:"instance_id"  binding:"required"`
-	RuleType    models.RuleType   `json:"rule_type"`
-	Database    string            `json:"database"`
-	DBUser      string            `json:"db_user"`
-	Address     string            `json:"address"`
-	AuthMethod  models.AuthMethod `json:"auth_method"`
-	Comment     string            `json:"comment"`
-	RuleOrder   int               `json:"rule_order"`
+	InstanceID string            `json:"instance_id"  binding:"required"`
+	RuleType   models.RuleType   `json:"rule_type"`
+	Database   string            `json:"database"`
+	DBUser     string            `json:"db_user"`
+	Address    string            `json:"address"`
+	AuthMethod models.AuthMethod `json:"auth_method"`
+	Comment    string            `json:"comment"`
+	RuleOrder  int               `json:"rule_order"`
 }
 
 func (h *RuleHandler) Create(c *gin.Context) {
@@ -73,6 +73,15 @@ func (h *RuleHandler) Create(c *gin.Context) {
 		return
 	}
 
+	// Write-back immediately — a rule that only exists in the database but
+	// was never pushed to the live pg_hba.conf looks "Enabled" in the UI
+	// while real connections to the server are still rejected.
+	if err := h.writer.WriteAndReload(iid, &uid, claims.Username, c.ClientIP()); err != nil {
+		h.db.Delete(rule)
+		c.JSON(http.StatusBadGateway, gin.H{"error": "failed to sync new rule to pg_hba.conf on the server: " + err.Error()})
+		return
+	}
+
 	h.db.Preload("Instance").Preload("Instance.Host").First(rule, "id = ?", rule.ID)
 
 	h.audit.Log(&uid, claims.Username, models.EventAddRule,
@@ -96,6 +105,16 @@ func (h *RuleHandler) Update(c *gin.Context) {
 		return
 	}
 	h.hba.CreateBackup(rule.InstanceID, "before_edit", "auto-backup before edit rule", nil)
+
+	previous := map[string]interface{}{
+		"rule_type":   rule.RuleType,
+		"database":    rule.Database,
+		"db_user":     rule.DBUser,
+		"address":     rule.Address,
+		"auth_method": rule.AuthMethod,
+		"comment":     rule.Comment,
+		"rule_order":  rule.RuleOrder,
+	}
 	if err := h.db.Model(&rule).Updates(map[string]interface{}{
 		"rule_type":   req.RuleType,
 		"database":    req.Database,
@@ -109,6 +128,15 @@ func (h *RuleHandler) Update(c *gin.Context) {
 		return
 	}
 	claims := middleware.GetClaims(c)
+
+	// Write-back immediately so an edited rule's effect on the server
+	// matches what the UI shows right away, same as Create.
+	if err := h.writer.WriteAndReload(rule.InstanceID, &claims.UserID, claims.Username, c.ClientIP()); err != nil {
+		h.db.Model(&rule).Updates(previous)
+		c.JSON(http.StatusBadGateway, gin.H{"error": "update reverted — failed to sync to pg_hba.conf on the server: " + err.Error()})
+		return
+	}
+
 	h.audit.Log(&claims.UserID, claims.Username, models.EventEditRule, rule.Address, &rule.InstanceID, "", c.ClientIP(), nil)
 	c.JSON(http.StatusOK, rule)
 }
@@ -127,6 +155,20 @@ func (h *RuleHandler) Delete(c *gin.Context) {
 	}
 	claims := middleware.GetClaims(c)
 	h.audit.Log(&claims.UserID, claims.Username, models.EventDeleteRule, rule.Address, &rule.InstanceID, "", c.ClientIP(), nil)
+
+	// The row is already gone from the DB — this is a "revoke"-shaped write-
+	// back failure, not a "grant" one: honor the delete (don't resurrect the
+	// row) but surface loudly that the rule may still be physically present
+	// on the server until this is retried.
+	if err := h.writer.WriteAndReload(rule.InstanceID, &claims.UserID, claims.Username, c.ClientIP()); err != nil {
+		log.Printf("[rules] write-back failed after delete for instance %s: %v", rule.InstanceID, err)
+		c.JSON(http.StatusOK, gin.H{
+			"message":           "rule deleted in database, but failed to sync pg_hba.conf on the server",
+			"write_back_failed": true,
+			"warning":           "The deleted rule may still be physically active on the server until this is retried: " + err.Error(),
+		})
+		return
+	}
 	c.JSON(http.StatusOK, gin.H{"message": "rule deleted"})
 }
 
@@ -142,6 +184,16 @@ func (h *RuleHandler) Enable(c *gin.Context) {
 		return
 	}
 	claims := middleware.GetClaims(c)
+
+	// Enabling is "grant"-shaped: if the write-back fails, roll back to
+	// disabled rather than leave the UI showing "Enabled" for a rule that
+	// was never actually pushed to the server's pg_hba.conf.
+	if err := h.writer.WriteAndReload(rule.InstanceID, &claims.UserID, claims.Username, c.ClientIP()); err != nil {
+		h.db.Model(&rule).Update("enabled", false)
+		c.JSON(http.StatusBadGateway, gin.H{"error": "rule reverted — failed to sync to pg_hba.conf on the server: " + err.Error()})
+		return
+	}
+
 	h.audit.Log(&claims.UserID, claims.Username, models.EventEnableRule, rule.Address, &rule.InstanceID, "", c.ClientIP(), nil)
 	c.JSON(http.StatusOK, gin.H{"enabled": true})
 }
@@ -159,6 +211,18 @@ func (h *RuleHandler) Disable(c *gin.Context) {
 	}
 	claims := middleware.GetClaims(c)
 	h.audit.Log(&claims.UserID, claims.Username, models.EventDisableRule, rule.Address, &rule.InstanceID, "", c.ClientIP(), nil)
+
+	// Disabling is "revoke"-shaped: honor the DB intent even if write-back
+	// fails, but surface it loudly — the rule may still be physically live.
+	if err := h.writer.WriteAndReload(rule.InstanceID, &claims.UserID, claims.Username, c.ClientIP()); err != nil {
+		log.Printf("[rules] write-back failed after disable for instance %s: %v", rule.InstanceID, err)
+		c.JSON(http.StatusOK, gin.H{
+			"enabled":           false,
+			"write_back_failed": true,
+			"warning":           "Access may still be physically active on the server until this is retried: " + err.Error(),
+		})
+		return
+	}
 	c.JSON(http.StatusOK, gin.H{"enabled": false})
 }
 
@@ -190,6 +254,8 @@ func (h *RuleHandler) SetTemporary(c *gin.Context) {
 	expiresAt := calcRuleExpiry(req.DurationValue, req.DurationUnit)
 
 	// Mark rule as temporary
+	previousComment := rule.Comment
+	previousEnabled := rule.Enabled
 	comment := fmt.Sprintf("Temporary access — expires %s", expiresAt.UTC().Format(time.RFC3339))
 	if err := h.db.Model(&rule).Updates(map[string]interface{}{
 		"is_temporary": true,
@@ -214,8 +280,18 @@ func (h *RuleHandler) SetTemporary(c *gin.Context) {
 		// Without this row the expiry scheduler has nothing to find —
 		// roll the rule back to permanent instead of leaving it flagged
 		// is_temporary with no tracked expiry.
-		h.db.Model(&rule).Update("is_temporary", false)
+		h.db.Model(&rule).Updates(map[string]interface{}{"is_temporary": false, "comment": previousComment, "enabled": previousEnabled})
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to create temp access tracking: " + err.Error()})
+		return
+	}
+
+	// This forces enabled=true like Enable() does — same "grant"-shaped
+	// rollback if the write-back fails, so the UI never shows a rule as
+	// temporary-and-enabled when it was never actually pushed to the server.
+	if err := h.writer.WriteAndReload(rule.InstanceID, &uid, claims.Username, c.ClientIP()); err != nil {
+		h.db.Delete(ta)
+		h.db.Model(&rule).Updates(map[string]interface{}{"is_temporary": false, "comment": previousComment, "enabled": previousEnabled})
+		c.JSON(http.StatusBadGateway, gin.H{"error": "set-temporary reverted — failed to sync to pg_hba.conf on the server: " + err.Error()})
 		return
 	}
 
@@ -241,15 +317,20 @@ func (h *RuleHandler) SetTemporary(c *gin.Context) {
 func calcRuleExpiry(value int, unit models.TempDurationUnit) time.Time {
 	now := time.Now()
 	switch unit {
-	case models.DurMinutes: return now.Add(time.Duration(value) * time.Minute)
-	case models.DurHours:   return now.Add(time.Duration(value) * time.Hour)
-	case models.DurDays:    return now.AddDate(0, 0, value)
-	case models.DurWeeks:   return now.AddDate(0, 0, value*7)
-	case models.DurMonths:  return now.AddDate(0, value, 0)
-	default:                return now.Add(time.Duration(value) * time.Hour)
+	case models.DurMinutes:
+		return now.Add(time.Duration(value) * time.Minute)
+	case models.DurHours:
+		return now.Add(time.Duration(value) * time.Hour)
+	case models.DurDays:
+		return now.AddDate(0, 0, value)
+	case models.DurWeeks:
+		return now.AddDate(0, 0, value*7)
+	case models.DurMonths:
+		return now.AddDate(0, value, 0)
+	default:
+		return now.Add(time.Duration(value) * time.Hour)
 	}
 }
-
 
 // Reorder — update rule_order for multiple rules at once
 func (h *RuleHandler) Reorder(c *gin.Context) {
@@ -300,8 +381,8 @@ func (h *RuleHandler) Reorder(c *gin.Context) {
 // CloneRules — copy rules dari instance A ke instance B
 func (h *RuleHandler) CloneRules(c *gin.Context) {
 	type cloneReq struct {
-		SourceInstanceID string `json:"source_instance_id" binding:"required"`
-		TargetInstanceID string `json:"target_instance_id" binding:"required"`
+		SourceInstanceID  string `json:"source_instance_id" binding:"required"`
+		TargetInstanceID  string `json:"target_instance_id" binding:"required"`
 		OverwriteExisting bool   `json:"overwrite_existing"`
 		WriteBack         bool   `json:"write_back"`
 	}
@@ -407,10 +488,10 @@ func (h *RuleHandler) CloneRules(c *gin.Context) {
 		fmt.Sprintf("clone from %s:%d to %s:%d", src.InstanceName, src.Port, dst.InstanceName, dst.Port),
 		&dstID, fmt.Sprintf("%s:%d", dst.InstanceName, dst.Port), c.ClientIP(),
 		map[string]interface{}{
-			"source":   fmt.Sprintf("%s:%d", src.InstanceName, src.Port),
-			"target":   fmt.Sprintf("%s:%d", dst.InstanceName, dst.Port),
-			"cloned":   cloned,
-			"skipped":  skipped,
+			"source":    fmt.Sprintf("%s:%d", src.InstanceName, src.Port),
+			"target":    fmt.Sprintf("%s:%d", dst.InstanceName, dst.Port),
+			"cloned":    cloned,
+			"skipped":   skipped,
 			"overwrite": req.OverwriteExisting,
 		})
 

@@ -728,13 +728,19 @@ async function load() {
 async function toggleRule(rule: HBARule) {
   try {
     if (rule.enabled) {
-      await rulesApi.disable(rule.id)
+      const { data } = await rulesApi.disable(rule.id)
       rule.enabled = false
+      if (data?.write_back_failed) {
+        toast.error(data.warning || 'Rule disabled in database, but failed to sync to the server')
+      }
     } else {
       await rulesApi.enable(rule.id)
       rule.enabled = true
     }
-  } catch { toast.error('Failed to toggle rule'); await load() }
+  } catch (e: any) {
+    toast.error(e.response?.data?.error || 'Failed to toggle rule')
+    await load()
+  }
 }
 
 function openCreate() {
@@ -769,10 +775,16 @@ async function saveRule() {
 async function deleteRule(rule: HBARule) {
   if (!confirm(`Delete rule ${rule.address}?`)) return
   try {
-    await rulesApi.delete(rule.id)
-    toast.success('Rule deleted')
+    const { data } = await rulesApi.delete(rule.id)
+    if (data?.write_back_failed) {
+      toast.error(data.warning || 'Rule deleted in database, but failed to sync to the server')
+    } else {
+      toast.success('Rule deleted')
+    }
     await load()
-  } catch { toast.error('Delete failed') }
+  } catch (e: any) {
+    toast.error(e.response?.data?.error || 'Delete failed')
+  }
 }
 
 async function reloadAll() {
