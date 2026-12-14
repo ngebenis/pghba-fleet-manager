@@ -288,10 +288,12 @@
 <script setup lang="ts">
 import { ref, computed, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
+import { useToast } from 'vue-toastification'
 import api from '@/api'
 import dayjs from 'dayjs'
 
 const router = useRouter()
+const toast = useToast()
 const stats = ref<any>({})
 const selectedEnv = ref('')
 
@@ -389,8 +391,12 @@ async function runHealthCheck() {
 
 async function load() {
   const params = selectedEnv.value ? { environment: selectedEnv.value } : {}
-  const { data } = await api.get('/dashboard/stats', { params })
-  stats.value = data
+  try {
+    const { data } = await api.get('/dashboard/stats', { params })
+    stats.value = data
+  } catch (e: any) {
+    toast.error(e.response?.data?.error || 'Failed to load dashboard stats')
+  }
 }
 
 function selectEnv(env: string) {

@@ -136,10 +136,16 @@
             <td style="font-size:11px;color:var(--c-muted)">{{ log.instance_label || '—' }}</td>
             <td style="font-family:monospace;font-size:11px;color:var(--c-muted)">{{ log.client_ip || '—' }}</td>
             <td>
-              <button v-if="log.detail && log.detail !== 'null' && log.detail !== '{}'"
-                class="btn btn-ghost btn-sm" @click="showDetail(log)" title="View detail">
-                <i class="ti ti-braces"></i>
-              </button>
+              <div style="display:flex;gap:4px">
+                <button v-if="log.detail && log.detail !== 'null' && log.detail !== '{}'"
+                  class="btn btn-ghost btn-sm" @click="showDetail(log)" title="View detail">
+                  <i class="ti ti-braces"></i>
+                </button>
+                <button v-if="hasDiff(log)"
+                  class="btn btn-ghost btn-sm" @click="showDiff(log)" title="View pg_hba.conf diff">
+                  <i class="ti ti-git-diff"></i>
+                </button>
+              </div>
             </td>
           </tr>
           <tr v-if="!loading && logs.length === 0">
@@ -344,6 +350,9 @@ const pageSize  = ref(50)
 const detailLog = ref<AuditLog | null>(null)
 const instances = ref<PGInstance[]>([])
 const allUsers  = ref<string[]>([])
+const diffData    = ref<any>(null)
+const loadingDiff = ref(false)
+const diffTab     = ref<'unified' | 'split' | 'after' | 'before'>('unified')
 
 const filters = ref({
   event: '', username: '', instance_id: '', from: '', to: ''
@@ -404,6 +413,11 @@ function parsedDetail(detail: string) {
   try { return JSON.parse(detail) } catch { return null }
 }
 
+function hasDiff(log: AuditLog) {
+  if (log.event !== 'ReloadConf') return false
+  return !!parsedDetail(log.detail)?.diff_id
+}
+
 async function showDiff(log: any) {
   const detail = parsedDetail(log.detail)
   if (!detail?.diff_id) return
@@ -413,8 +427,8 @@ async function showDiff(log: any) {
   try {
     const { data } = await api.get(`/audit/diff/${detail.diff_id}`)
     diffData.value = { ...data, instance_label: log.instance_label }
-  } catch {
-    toast.error('Failed to load diff')
+  } catch (e: any) {
+    toast.error(e.response?.data?.error || 'Failed to load diff')
     diffData.value = null
   } finally {
     loadingDiff.value = false
@@ -433,12 +447,12 @@ function showDetail(log: AuditLog) { detailLog.value = log }
 async function load() {
   loading.value = true
   try {
-    const params: any = { limit: pageSize.value, page: page.value }
+    const params: any = { limit: pageSize.value, page: page.value + 1 }
     if (filters.value.event)       params.event       = filters.value.event
     if (filters.value.username)    params.username    = filters.value.username
     if (filters.value.instance_id) params.instance_id = filters.value.instance_id
     if (filters.value.from)        params.from        = filters.value.from
-    if (filters.value.to)          params.to          = filters.value.to + 'T23:59:59'
+    if (filters.value.to)          params.to          = filters.value.to
     const { data } = await auditApi.list(params)
     logs.value  = data.data || []
     total.value = data.total || 0
@@ -465,7 +479,7 @@ async function exportCSV() {
     if (filters.value.username)    params.username    = filters.value.username
     if (filters.value.instance_id) params.instance_id = filters.value.instance_id
     if (filters.value.from)        params.from        = filters.value.from
-    if (filters.value.to)          params.to          = filters.value.to + 'T23:59:59'
+    if (filters.value.to)          params.to          = filters.value.to
 
     const { data } = await auditApi.list(params)
     const allLogs: AuditLog[] = data.data || []

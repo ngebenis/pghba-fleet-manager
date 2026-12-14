@@ -23,34 +23,53 @@ func (h *DashboardHandler) Stats(c *gin.Context) {
 	var totalHosts, totalInstances, totalRules, tempRules, onlineInstances int64
 
 	hostQ := h.db.Model(&models.DBHost{}).Where("active = true")
-	instQ := h.db.Model(&models.PGInstance{})
+	// Instances/online/rules are joined back to db_hosts and restricted to
+	// active hosts too, same as hostQ and the per-environment breakdown
+	// query below (WHERE h.active = true) — otherwise instances/rules that
+	// belong to a decommissioned (inactive) host would still be counted
+	// here while being excluded from total_hosts and env_stats, making the
+	// top-line totals disagree with the per-environment breakdown shown on
+	// the same dashboard.
+	instQ := h.db.Model(&models.PGInstance{}).
+		Joins("JOIN db_hosts ON db_hosts.id = pg_instances.host_id").
+		Where("db_hosts.active = true")
 	if env != "" {
 		hostQ = hostQ.Where("environment = ?", env)
-		instQ = instQ.Joins("JOIN db_hosts ON db_hosts.id = pg_instances.host_id").
-			Where("db_hosts.environment = ?", env)
+		instQ = instQ.Where("db_hosts.environment = ?", env)
 	}
 
 	hostQ.Count(&totalHosts)
 	instQ.Count(&totalInstances)
 
-	onlineQ := h.db.Model(&models.PGInstance{}).Where("status = 'Online'")
+	onlineQ := h.db.Model(&models.PGInstance{}).
+		Joins("JOIN db_hosts ON db_hosts.id = pg_instances.host_id").
+		Where("db_hosts.active = true AND pg_instances.status = 'Online'")
 	if env != "" {
-		onlineQ = onlineQ.Joins("JOIN db_hosts ON db_hosts.id = pg_instances.host_id").
-			Where("db_hosts.environment = ?", env)
+		onlineQ = onlineQ.Where("db_hosts.environment = ?", env)
 	}
 	onlineQ.Count(&onlineInstances)
 
-	ruleQ := h.db.Model(&models.HBARule{})
+	ruleQ := h.db.Model(&models.HBARule{}).
+		Joins("JOIN pg_instances ON pg_instances.id = hba_rules.instance_id").
+		Joins("JOIN db_hosts ON db_hosts.id = pg_instances.host_id").
+		Where("db_hosts.active = true")
 	if env != "" {
-		ruleQ = ruleQ.Joins("JOIN pg_instances ON pg_instances.id = hba_rules.instance_id").
-			Joins("JOIN db_hosts ON db_hosts.id = pg_instances.host_id").
-			Where("db_hosts.environment = ?", env)
+		ruleQ = ruleQ.Where("db_hosts.environment = ?", env)
 	}
 	ruleQ.Count(&totalRules)
 
-	h.db.Model(&models.TempAccess{}).
-		Where("revoked = false AND expires_at > ?", time.Now()).
-		Count(&tempRules)
+	// Active temp access must respect the environment filter too, same as
+	// every other stat above — otherwise selecting a single environment
+	// still shows the global temp-access count instead of that
+	// environment's.
+	tempQ := h.db.Model(&models.TempAccess{}).
+		Where("revoked = false AND expires_at > ?", time.Now())
+	if env != "" {
+		tempQ = tempQ.Joins("JOIN pg_instances ON pg_instances.id = temp_access.instance_id").
+			Joins("JOIN db_hosts ON db_hosts.id = pg_instances.host_id").
+			Where("db_hosts.environment = ?", env)
+	}
+	tempQ.Count(&tempRules)
 
 	// Per-environment stats
 	type envStat struct {
@@ -83,12 +102,13 @@ func (h *DashboardHandler) Stats(c *gin.Context) {
 	}
 	var versionDist []versionCount
 	vq := h.db.Model(&models.PGInstance{}).
-		Select("pg_version, COUNT(*) as count").
-		Group("pg_version").
-		Order("pg_version DESC")
+		Select("pg_instances.pg_version, COUNT(*) as count").
+		Joins("JOIN db_hosts ON db_hosts.id = pg_instances.host_id").
+		Where("db_hosts.active = true").
+		Group("pg_instances.pg_version").
+		Order("pg_instances.pg_version DESC")
 	if env != "" {
-		vq = vq.Joins("JOIN db_hosts ON db_hosts.id = pg_instances.host_id").
-			Where("db_hosts.environment = ?", env)
+		vq = vq.Where("db_hosts.environment = ?", env)
 	}
 	vq.Scan(&versionDist)
 

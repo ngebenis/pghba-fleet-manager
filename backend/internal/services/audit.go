@@ -2,6 +2,7 @@ package services
 
 import (
 	"encoding/json"
+	"log"
 
 	"github.com/google/uuid"
 	"github.com/pghba-manager/backend/internal/models"
@@ -35,7 +36,7 @@ func (s *AuditService) Log(
 		}
 	}
 
-	log := &models.AuditLog{
+	entry := &models.AuditLog{
 		UserID:        userID,
 		Username:      username,
 		Event:         event,
@@ -45,5 +46,7 @@ func (s *AuditService) Log(
 		ClientIP:      clientIP,
 		Detail:        detailJSON,
 	}
-	s.db.Create(log)
+	if err := s.db.Create(entry).Error; err != nil {
+		log.Printf("[audit] failed to write audit log (event=%s user=%s target=%s): %v", event, username, target, err)
+	}
 }
